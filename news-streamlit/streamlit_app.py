@@ -4,29 +4,56 @@ from dateutil import tz
 from typing import List, Dict, Any
 import httpx
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 import pandas as pd
+import feedparser
 
-
+# -----------------------------
+# Page setup
+# -----------------------------
 st.set_page_config(page_title="Trending News", page_icon="📰", layout="wide")
 
-
-DEFAULT_CATEGORIES = {
-    "general": ["news", "worldnews"],
-    "technology": ["technology", "programming", "gadgets"],
-    "sports": ["sports", "soccer", "nba"],
-    "entertainment": ["entertainment", "movies", "television"],
-    "business": ["business", "economy", "stocks"],
-    "science": ["science"],
+# -----------------------------
+# Category -> RSS feeds
+# -----------------------------
+RSS_FEEDS = {
+    "general": [
+        ("BBC News", "https://feeds.bbci.co.uk/news/rss.xml"),
+        ("AP News", "https://feedx.net/rss/ap.xml"),
+        ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+    ],
+    "technology": [
+        ("TechCrunch", "https://techcrunch.com/feed/"),
+        ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index"),
+        ("The Verge", "https://www.theverge.com/rss/index.xml"),
+    ],
+    "sports": [
+        ("ESPN", "https://www.espn.com/espn/rss/news"),
+        ("BBC Sport", "https://feeds.bbci.co.uk/sport/rss.xml"),
+    ],
+    "entertainment": [
+        ("Variety", "https://variety.com/feed/"),
+        ("The Verge - Entertainment", "https://www.theverge.com/rss/entertainment/index.xml"),
+    ],
+    "business": [
+        ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
+        ("MarketWatch", "https://feeds.marketwatch.com/marketwatch/topstories/"),
+    ],
+    "science": [
+        ("Science Daily", "https://www.sciencedaily.com/rss/all.xml"),
+        ("Phys.org", "https://phys.org/rss-feed/"),
+    ],
 }
 
-
+# -----------------------------
+# Utilities: scoring, time, etc.
+# -----------------------------
 def time_decay_score(dt: datetime | None) -> float:
     if not dt:
         return 0.0
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     age_hours = (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0
-    # Recent posts get higher score; ~1 day half-life
     return 100.0 * math.exp(-age_hours / 24.0)
 
 def normalize_points(points: int | None) -> float:
@@ -47,13 +74,20 @@ def parse_dt_iso(s: str | None) -> datetime | None:
 def fmt_time(dt: datetime | None) -> str:
     if not dt:
         return "unknown"
-    local = dt.astimezone(tz.tzlocal())
-    return local.strftime("%Y-%m-%d %H:%M")
+    try:
+        local = dt.astimezone(tz.tzlocal())
+        return local.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(dt)[:16]
 
-
+# -----------------------------
+# Fetchers
+# -----------------------------
 HN_URL = "https://hn.algolia.com/api/v1/search?tags=front_page"
-REDDIT_TPL = "https://www.reddit.com/r/{sub}/hot.json?limit=25"
-HEADERS = {"User-Agent": "NewsStreamlit/2.0 (+https://example.com)"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    "Accept": "application/json",
+}
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_hn() -> List[Dict[str, Any]]:
@@ -85,58 +119,65 @@ def fetch_hn() -> List[Dict[str, Any]]:
     return out
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_reddit(sub: str) -> List[Dict[str, Any]]:
-    url = REDDIT_TPL.format(sub=sub)
+def fetch_rss(source_name: str, feed_url: str) -> List[Dict[str, Any]]:
     try:
         with httpx.Client(timeout=15.0, headers=HEADERS) as client:
-            r = client.get(url)
+            r = client.get(feed_url)
             r.raise_for_status()
-            data = r.json()
+            content = r.text
     except Exception as e:
-        return [{"__error__": f"r/{sub} fetch failed: {e}"}]
+        return [{"__error__": f"{source_name} RSS fetch failed: {e}"}]
 
+    feed = feedparser.parse(content)
     out: List[Dict[str, Any]] = []
-    for child in data.get("data", {}).get("children", []):
-        d = child.get("data", {})
+    for entry in feed.entries[:30]:
+        title = entry.get("title", "(no title)")
+        link = entry.get("link", "")
+        published = entry.get("published") or entry.get("updated") or entry.get("created")
         dt = None
-        cu = d.get("created_utc")
-        try:
-            if cu:
-                dt = datetime.fromtimestamp(float(cu), tz=timezone.utc)
-        except Exception:
-            dt = None
+        if published:
+            try:
+                dt = datetime(*published[:6], tzinfo=timezone.utc)
+            except Exception:
+                try:
+                    from email.utils import parsedate_to_datetime
+                    dt = parsedate_to_datetime(published)
+                except Exception:
+                    dt = None
+        author = entry.get("author", "")
         out.append({
-            "title": d.get("title") or "(no title)",
-            "url": d.get("url_overridden_by_dest") or d.get("url") or f"https://reddit.com{d.get('permalink','')}",
-            "source": f"r/{sub}",
-            "points": int(d.get("ups") or d.get("score") or 0),
-            "comments": int(d.get("num_comments") or 0),
-            "author": d.get("author"),
+            "title": title,
+            "url": link,
+            "source": source_name,
+            "points": 0,
+            "comments": 0,
+            "author": author,
             "published_at": dt,
         })
     return out
 
-
+# -----------------------------
+# Aggregation
+# -----------------------------
 def aggregate(
     category: str,
     enable_hn: bool,
-    enable_reddit: bool,
-    subreddits: List[str]
+    enable_rss: bool,
+    selected_feeds: List[tuple],
 ) -> List[Dict[str, Any]]:
     articles: List[Dict[str, Any]] = []
 
-    if enable_reddit:
-        for s in subreddits:
-            articles.extend(fetch_reddit(s))
+    if enable_rss:
+        for source_name, feed_url in selected_feeds:
+            articles.extend(fetch_rss(source_name, feed_url))
 
     if enable_hn:
         articles.extend(fetch_hn())
 
     for a in articles:
-        a["score"] = normalize_points(a.get("points")) + time_decay_score(a.get("published_at"))
+        a["score"] = time_decay_score(a.get("published_at")) + normalize_points(a.get("points"))
         a["category"] = category
 
-    # De-duplicate by (url, title)
     seen = set()
     deduped: List[Dict[str, Any]] = []
     for a in articles:
@@ -148,20 +189,25 @@ def aggregate(
 
     return deduped
 
+# -----------------------------
+# Sidebar controls
+# -----------------------------
 st.sidebar.title("Settings")
 
 if "favorites" not in st.session_state:
     st.session_state["favorites"] = {}
 
-category = st.sidebar.selectbox("Category", list(DEFAULT_CATEGORIES.keys()), index=0)
-default_subs = DEFAULT_CATEGORIES.get(category, DEFAULT_CATEGORIES["general"])
-user_subs = st.sidebar.multiselect("Subreddits for this category", default_subs, default=default_subs)
+category = st.sidebar.selectbox("Category", list(RSS_FEEDS.keys()), index=0)
+available_feeds = RSS_FEEDS.get(category, RSS_FEEDS["general"])
+feed_names = [f[0] for f in available_feeds]
+selected_feed_names = st.sidebar.multiselect("News sources", feed_names, default=feed_names)
+selected_feeds = [available_feeds[i] for i, name in enumerate(feed_names) if name in selected_feed_names]
 
 cols_src = st.sidebar.columns(2)
 with cols_src[0]:
     enable_hn = st.checkbox("Hacker News", value=True)
 with cols_src[1]:
-    enable_reddit = st.checkbox("Reddit", value=True)
+    enable_rss = st.checkbox("RSS Feeds", value=True)
 
 st.sidebar.markdown("### Filters")
 search_q = st.sidebar.text_input("Search in title")
@@ -169,25 +215,25 @@ include_kw = st.sidebar.text_input("Include keywords (comma-sep)")
 exclude_kw = st.sidebar.text_input("Exclude keywords (comma-sep)")
 
 st.sidebar.markdown("### Sorting & Pagination")
-sort_by = st.sidebar.selectbox("Sort by", ["Score (default)", "Points", "Newest"], index=0)
+sort_by = st.sidebar.selectbox("Sort by", ["Score (default)", "Newest"], index=0)
 page_size = st.sidebar.slider("Page size", 5, 50, 10)
 page = st.sidebar.number_input("Page #", min_value=1, value=1, step=1)
 
 auto_refresh = st.sidebar.checkbox("Auto refresh every 60s", value=False)
 if auto_refresh:
-    st.experimental_rerun  # noop reference to avoid linter warning
-    st.runtime.legacy_caching.caching._mem_caches  # no-op to keep importers happy
-    st.experimental_set_query_params(refresh=str(datetime.utcnow().timestamp()))
-    st.autorefresh(interval=60_000, limit=1000, key="autorefresh")
+    st.query_params["refresh"] = str(datetime.now(timezone.utc).timestamp())
+    st_autorefresh(interval=60_000, limit=1000, key="autorefresh")
 
-
+# -----------------------------
+# Main content
+# -----------------------------
 st.title("📰 Trending News (Streamlit)")
 
 with st.spinner("Fetching…"):
-    if not (enable_hn or enable_reddit):
+    if not (enable_hn or enable_rss):
         items: List[Dict[str, Any]] = []
     else:
-        items = aggregate(category, enable_hn, enable_reddit, user_subs)
+        items = aggregate(category, enable_hn, enable_rss, selected_feeds)
 
 errors = [a["__error__"] for a in items if "__error__" in a]
 items = [a for a in items if "__error__" not in a]
@@ -197,7 +243,7 @@ if errors:
             st.write("- " + str(e))
 
 if search_q:
-    items = [a for a in items if search_q.lower() in (a.get("title","").lower())]
+    items = [a for a in items if search_q.lower() in (a.get("title", "").lower())]
 
 def matches_keywords(text: str, keywords_csv: str, must_include: bool) -> bool:
     if not keywords_csv.strip():
@@ -221,12 +267,9 @@ for a in items:
     filtered.append(a)
 items = filtered
 
-
-if sort_by == "Points":
-    items.sort(key=lambda x: (x.get("points") or 0), reverse=True)
-elif sort_by == "Newest":
+if sort_by == "Newest":
     items.sort(key=lambda x: x.get("published_at") or datetime.fromtimestamp(0, tz=timezone.utc), reverse=True)
-else:  # Score
+else:
     items.sort(key=lambda x: x.get("score") or 0.0, reverse=True)
 
 total = len(items)
@@ -234,8 +277,7 @@ start = (page - 1) * page_size
 end = start + page_size
 page_items = items[start:end]
 
-st.caption(f"{total} articles • showing {start+1}-{min(end,total)}")
-
+st.caption(f"{total} articles • showing {start+1}-{min(end, total)}")
 
 def to_df(rows: List[Dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame([{
@@ -278,7 +320,7 @@ for a in page_items:
         st.markdown(f"**[{a['title']}]({a['url']})**")
         st.caption(f"{a['source']} • {a['category']} • {fmt_time(a['published_at'])}")
     with col2:
-        st.metric("Score", f"{a['score']:.1f}", help=f"points={a['points']}, comments={a['comments']}")
+        st.metric("Score", f"{a['score']:.1f}")
     with col3:
         fav_key = (a.get("url") or a.get("title"))
         is_fav = fav_key in st.session_state["favorites"]
@@ -293,4 +335,4 @@ with st.expander(f"⭐ Favorites ({len(st.session_state['favorites'])})"):
         for a in st.session_state["favorites"].values():
             st.markdown(f"- **[{a['title']}]({a['url']})** — {a['source']} • {fmt_time(a['published_at'])}")
 
-st.caption("Sources: Hacker News (Algolia API) and Reddit hot posts. Data cached 5 minutes.")
+st.caption("Sources: Hacker News (Algolia API) and RSS news feeds. Data cached 5 minutes.")
